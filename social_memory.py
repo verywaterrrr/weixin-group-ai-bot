@@ -45,7 +45,8 @@ COMMANDS = {'查看我的记忆': 'view', '忘记我': 'forget', '删除我的�
 
 
 def command(text):
-    return COMMANDS.get(text.strip().rstrip('。！!'))
+    normalized = text.strip().rstrip('。！!').translate(str.maketrans('記憶刪復錄', '记忆删复录'))
+    return COMMANDS.get(normalized)
 
 
 def digest(value):

@@ -32,11 +32,22 @@ def main_window(d):
     return candidates[0]
 
 
+def display_scale(w):
+    g = w.get_geometry()
+    if (g.width, g.height) == (980, 710):
+        return 1
+    if (g.width, g.height) == (1960, 1420):
+        return 2
+    raise RuntimeError('Unsupported WeChat window size; refusing group routing')
+
+
 def signature(w):
     g = w.get_geometry()
+    scale = display_scale(w)
     # Title strip only. Notification badges and message contents are excluded.
-    data = w.get_image(280, 26, g.width - 360, 38, 2, 0xffffffff)
-    img = Image.frombytes('RGB', (g.width - 360, 38), data.data, 'raw', 'BGRX')
+    width, height = g.width - 360 * scale, 38 * scale
+    data = w.get_image(280 * scale, 26 * scale, width, height, 2, 0xffffffff)
+    img = Image.frombytes('RGB', (width, height), data.data, 'raw', 'BGRX')
     return {'width': g.width, 'height': g.height,
             'title_sha256': hashlib.sha256(img.tobytes()).hexdigest()}
 
@@ -83,8 +94,9 @@ def paste(text):
 
 
 def select_group(w, group_name, unique_result=False):
+    scale = display_scale(w)
     xdo('key', '--clearmodifiers', 'Escape')
-    xdo('mousemove', '--window', w.id, 145, 42, 'click', '1')
+    xdo('mousemove', '--window', w.id, 145 * scale, 42 * scale, 'click', '1')
     xdo('key', '--clearmodifiers', 'ctrl+a')
     paste(group_name)
     # Network suggestions vary in count. Locate the actual search popup and
@@ -97,11 +109,14 @@ def select_group(w, group_name, unique_result=False):
     while time.monotonic() < deadline:
         popups = []
         for child in root.query_tree().children:
-            g = child.get_geometry()
-            if (child.get_attributes().map_state == 2 and 300 <= g.width <= 500
-                    and 120 <= g.height <= 600 and abs(g.x - origin.x - 74) <= 4
-                    and abs(g.y - origin.y - 58) <= 4):
-                popups.append(g)
+            try:
+                g = child.get_geometry()
+                if (child.get_attributes().map_state == 2 and 300 * scale <= g.width <= 500 * scale
+                        and 120 * scale <= g.height <= 600 * scale and abs(g.x - origin.x - 74 * scale) <= 4 * scale
+                        and abs(g.y - origin.y - 58 * scale) <= 4 * scale):
+                    popups.append(g)
+            except (error.BadDrawable, error.BadWindow):
+                continue
         shape = None if len(popups) != 1 else (popups[0].x, popups[0].y, popups[0].width, popups[0].height)
         shot = None if shape is None else root.get_image(*shape, 2, 0xffffffff)
         state = None if shot is None else (shape, hashlib.sha256(shot.data).digest())
@@ -120,17 +135,17 @@ def select_group(w, group_name, unique_result=False):
     image = Image.frombytes('RGB', (popup.width, popup.height), popup_shot.data, 'raw', 'BGRX')
     avatar_rows = []
     for y in range(popup.height):
-        colored = sum(1 for x in range(8, min(48, popup.width))
+        colored = sum(1 for x in range(8 * scale, min(48 * scale, popup.width))
                       if sum(255 - channel for channel in image.getpixel((x, y))) > 30)
-        if colored >= 18:
+        if colored >= 18 * scale:
             avatar_rows.append(y)
     regions = []
     for y in avatar_rows:
-        if not regions or y > regions[-1][1] + 3:
+        if not regions or y > regions[-1][1] + 3 * scale:
             regions.append([y, y])
         else:
             regions[-1][1] = y
-    avatars = [region for region in regions if region[0] > 30 and region[1] - region[0] >= 24]
+    avatars = [region for region in regions if region[0] > 30 * scale and region[1] - region[0] >= 24 * scale]
     if not avatars:
         raise RuntimeError('Exact local group result could not be identified')
     # WeChat keyboard-selects the exact local group result. Enter is stable even
@@ -145,7 +160,7 @@ def select_group(w, group_name, unique_result=False):
             raise RuntimeError('Search results changed before selection')
         # Clicking the avatar toggles a preview instead of opening the chat.
         # Double-click the label, away from both avatar and info controls.
-        xdo('mousemove', popup.x + 124, popup.y + sum(avatars[0]) // 2,
+        xdo('mousemove', popup.x + 124 * scale, popup.y + sum(avatars[0]) // 2,
             'click', '--repeat', 2, '--delay', 120, '1')
     else:
         xdo('key', '--clearmodifiers', 'Return')
@@ -213,10 +228,6 @@ def main():
                 time.sleep(.1)
             if profile and profile['group_name'] == group_name and current == profile['signature']:
                 break
-            if payload.get('allow_profile_refresh'):
-                save_profile(profiles_path, profiles, group_id, group_name, current)
-                profile = profiles[group_id]
-                break
         if not profile or profile['group_name'] != group_name:
             raise RuntimeError('Unverified target group')
         verify(d, w, profile['signature'])
@@ -229,10 +240,54 @@ def main():
     if action == 'check':
         print('Group title verified')
         return
-    if action not in ('draft-check', 'send'):
+    if action == 'send-meme':
+        meme_root = Path('/bot/meme_pack').resolve()
+        path = Path(payload.get('path', '')).resolve()
+        relative = path.relative_to(meme_root) if path.is_relative_to(meme_root) else None
+        if (not path.is_relative_to(meme_root) or not path.is_file()
+                or relative is None or len(relative.parts) < 3 or relative.parts[1] != 'memes'
+                or relative.parts[0] not in ('deepseek', 'phoebe', 'aemeath')
+                or path.suffix.lower() not in ('.gif', '.jpg', '.jpeg', '.png')
+                or path.stat().st_size <= 0 or path.stat().st_size > 10 * 1024 * 1024):
+            raise ValueError('Invalid local meme asset')
+        try:
+            with Image.open(path) as image:
+                image.verify()
+        except Exception as exc:
+            raise ValueError('Meme asset is not a valid image') from exc
+        g = w.get_geometry()
+        xdo('mousemove', '--window', w.id, g.width // 2, g.height - 80, 'click', '1')
+        xdo('key', '--clearmodifiers', 'ctrl+a')
+        sentinel = '__WEIXIN_EMPTY_EDITOR__'
+        keeper = subprocess.Popen(['xclip', '-selection', 'clipboard', '-in', '-quiet'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            keeper.stdin.write(sentinel.encode())
+            keeper.stdin.close()
+            time.sleep(.1)
+            xdo('key', '--clearmodifiers', 'ctrl+c')
+            time.sleep(.1)
+            old = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'], timeout=3).decode()
+            if old not in ('', sentinel):
+                raise RuntimeError('Input already contains a draft; meme delivery stopped')
+        finally:
+            if keeper.poll() is None:
+                keeper.terminate()
+                keeper.wait(timeout=3)
+        uri = path.as_uri() + '\r\n'
+        subprocess.run(['xclip', '-selection', 'clipboard', '-t', 'text/uri-list', '-i'],
+                       input=uri.encode(), check=True, timeout=5)
+        time.sleep(.2)
+        xdo('key', '--clearmodifiers', 'ctrl+v')
+        time.sleep(1)
+        verify(d, w, template)
+        xdo('key', '--clearmodifiers', 'Return')
+        print('Meme submitted')
+        return
+    if action not in ('draft-check', 'send', 'quote-probe', 'send-quote'):
         raise ValueError('Unknown action')
-    text = payload['text']
-    if not isinstance(text, str) or not text.strip() or len(text) > 5000:
+    text = payload.get('text', '')
+    if action != 'quote-probe' and (not isinstance(text, str) or not text.strip() or len(text) > 5000):
         raise ValueError('Invalid reply text')
     g = w.get_geometry()
     xdo('mousemove', '--window', w.id, g.width // 2, g.height - 80, 'click', '1')
@@ -253,9 +308,60 @@ def main():
     finally:
         if keeper.poll() is None:
             keeper.terminate(); keeper.wait(timeout=3)
+    if action in ('quote-probe', 'send-quote'):
+        from quote_ui import prepare, lock_uncertain, verify_source
+        session = prepare(d, w, template, verify, xdo, payload.get('target_text'), payload.get('sender_names'),
+                          require_sender_preview=payload.get('require_sender_preview', True))
+        if action == 'quote-probe':
+            try:
+                session.cancel()
+            except Exception:
+                lock_uncertain()
+                raise
+            print('Quote preview verified and cleared; no message sent')
+            return
+        submitted = False
+        try:
+            verify(d, w, template)
+            xdo('mousemove', '--window', w.id, g.width // 2, g.height - 80, 'click', '1')
+            paste(text)
+            verify_source(group_id, payload['quote_source'])
+            session.verify_selection()
+            # From this point delivery may have occurred even if an error follows.
+            submitted = True
+            xdo('key', '--clearmodifiers', 'Return')
+            session.submitted()
+        except Exception:
+            if not submitted:
+                try:
+                    verify(d, w, template)
+                    xdo('key', '--clearmodifiers', 'ctrl+a', 'BackSpace')
+                    session.cancel()
+                except Exception:
+                    lock_uncertain()
+            else:
+                lock_uncertain()
+            raise
+        print('Quoted reply submitted')
+        return
     paste(text)
     verify(d, w, template)
     if action == 'send':
+        guard = payload.get('coverage_guard')
+        if guard:
+            try:
+                from quote_ui import covered_by_newer_text
+                covered = covered_by_newer_text(group_id, guard)
+            except Exception:
+                verify(d, w, template)
+                xdo('key', '--clearmodifiers', 'ctrl+a', 'BackSpace')
+                raise
+            if covered:
+                verify(d, w, template)
+                xdo('key', '--clearmodifiers', 'ctrl+a', 'BackSpace')
+                print('Newer text detected; draft cleared')
+                return
+            verify(d, w, template)
         xdo('key', '--clearmodifiers', 'Return')
         print('Reply submitted')
     else:

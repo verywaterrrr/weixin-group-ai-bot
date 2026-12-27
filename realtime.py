@@ -100,31 +100,43 @@ def estimate_tokens(value):
 
 
 def chat_complete(ai, messages, weather, token_budget=12800, extra_tools=(), tool_handler=None):
-    """Bounded tools; only the caller's bound handler may perform sticker delivery."""
+    """Bounded tools; only the caller's bound handler may queue media delivery."""
     inputs = list(messages)
-    total = 0
+    usage_totals = {'total_tokens': 0}
+    def add_usage(usage):
+        for key in ('total_tokens', 'prompt_tokens', 'completion_tokens',
+                    'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens'):
+            value = usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                usage_totals[key] = usage_totals.get(key, 0) + value
     remaining = 2
     other_remaining = 4
     tools = ([WEATHER_TOOL] if weather is not None else []) + list(extra_tools)
     allowed_extra = {t['function']['name'] for t in extra_tools}
+    require_plan = 'compose_group_reply' in allowed_extra
     for _ in range(4 if extra_tools else 2):
         if estimate_tokens({'messages': inputs, 'tools': tools}) > token_budget:
-            return '这次工具资料太长了，请把问题缩小一点。', {'total_tokens': total}
+            return '这次工具资料太长了，请把问题缩小一点。', dict(usage_totals)
         payload = {'model': ai.config['model'], 'messages': inputs, 'stream': False,
                    'max_tokens': ai.config.get('max_tokens', 1024), 'tools': tools,
                    'thinking': {'type': 'disabled'}}
         result = ai.request('/chat/completions', payload)
-        total += result.get('usage', {}).get('total_tokens', 0)
+        add_usage(result.get('usage', {}))
         message = result['choices'][0]['message']
         calls = message.get('tool_calls') or []
         if not calls:
             text = message.get('content')
             if not isinstance(text, str) or not text.strip():
                 raise RuntimeError('API returned no text reply')
-            return text, {'total_tokens': total}
+            if require_plan:
+                inputs.append({'role': 'assistant', 'content': text})
+                inputs.append({'role': 'system', 'content': '请用compose_group_reply提交刚才的简短回复、情绪及模式。不要直接输出文字。'})
+                continue
+            return text, dict(usage_totals)
         if len(calls) > 2:
             raise RuntimeError('Too many tool calls')
         inputs.append({'role': 'assistant', 'content': message.get('content'), 'tool_calls': calls})
+        fetching_weather = any(c.get('function', {}).get('name') == 'get_weather' for c in calls)
         for call in calls:
             output = {'error': '无效工具参数，未执行查询。'}
             try:
@@ -138,16 +150,25 @@ def chat_complete(ai, messages, weather, token_budget=12800, extra_tools=(), too
                     args = json.loads(function['arguments'])
                     if isinstance(args, dict):
                         other_remaining -= 1
-                        output = tool_handler(function['name'], args)
-                        if (function['name'] == 'send_sticker' and output.get('status') == 'confirmed'
+                        output = ({'error': '请等待本轮天气查询结果后再提交最终回复。'}
+                                  if fetching_weather and function['name'] == 'compose_group_reply'
+                                  else tool_handler(function['name'], args))
+                        if output.get('finish_reply') is True:
+                            return output['text_reply'], {**usage_totals,
+                                'response_mode': output['response_mode'], 'emotion': output['emotion'],
+                                'needs_two_sentences': output['needs_two_sentences']}
+                        if (output.get('status') in ('queued', 'confirmed')
                                 and output.get('finish_without_text') is True):
-                            return '', {'total_tokens': total}
+                            return '', dict(usage_totals)
             except (TypeError, ValueError, KeyError):
                 pass
             inputs.append({'role': 'tool', 'tool_call_id': call['id'],
                            'content': json.dumps(output, ensure_ascii=False)})
+    if require_plan:
+        raise RuntimeError('Model did not submit a valid reply plan')
     inputs.append({'role': 'system', 'content': '本轮查询次数已用完，仅依据已获得的数据简短回答。无数据时说明，不猜测。'})
     if estimate_tokens(inputs) > token_budget:
-        return '这次工具资料太长了，请把问题缩小一点。', {'total_tokens': total}
+        return '这次工具资料太长了，请把问题缩小一点。', dict(usage_totals)
     text, usage = ai.complete(inputs)
-    return text, {'total_tokens': total + usage.get('total_tokens', 0)}
+    add_usage(usage)
+    return text, dict(usage_totals)

@@ -81,6 +81,15 @@ class ToolTests(unittest.TestCase):
         self.weather.query.assert_not_called()
         self.assertEqual(self.ai.request.call_count, 1)
 
+    def test_usage_counts_all_tool_rounds(self):
+        first=response(calls=[call()]); first['usage'].update(prompt_tokens=8,prompt_cache_hit_tokens=5,prompt_cache_miss_tokens=3)
+        second=response('好的'); second['usage'].update(prompt_tokens=9,prompt_cache_hit_tokens=4,prompt_cache_miss_tokens=5)
+        self.ai.request.side_effect=[first,second]
+        _,usage=chat_complete(self.ai,self.messages,self.weather)
+        self.assertEqual(usage['prompt_tokens'],17)
+        self.assertEqual(usage['prompt_cache_hit_tokens'],9)
+        self.assertEqual(usage['prompt_cache_miss_tokens'],8)
+
     def test_weather_result_is_sent_to_flash(self):
         self.ai.request.side_effect = [response(calls=[call()]), response('北京明天25度。')]
         text, usage = chat_complete(self.ai, self.messages, self.weather)

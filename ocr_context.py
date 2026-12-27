@@ -64,9 +64,14 @@ class OCRImageContext(ImageContext):
         overview = overview[:min(650, max_chars // 3)]
         return (overview + '\n' + excerpt(result, question, max(150, max_chars - len(overview) - 1)))[:max_chars]
 
-    def cached(self, group_id, shard, local_id):
+    def cached(self, group_id, shard, local_id, *, sticker=False):
         vision = super().cached(group_id, shard, local_id)
         record = self.ocr_record(group_id, shard, local_id) if self.ocr else None
+        if sticker:
+            stored = self.state.execute('SELECT image_hash FROM image_memory WHERE group_id=? AND shard=? AND local_id=?',
+                                        (group_id, shard, local_id)).fetchone()
+            if not stored or not stored[0].startswith('sticker-v2:'):
+                vision = None
         if record and record['revision'] == self.ocr.revision:
             stored = self.state.execute('SELECT image_hash FROM image_memory WHERE group_id=? AND shard=? AND local_id=?',
                                        (group_id, shard, local_id)).fetchone()
@@ -91,12 +96,15 @@ class OCRImageContext(ImageContext):
                     raise ImageUnavailable('图片超过大小限制')
                 key, xor = self.keys(account, data) if data[:6] == b'\x07\x08V2\x08\x07' else (None, None)
                 sticker = (item.get('local_type', 3) & 0xffffffff) == 47
-                decoded = (data if path.suffix == '.jpg' else self.decode_sticker(data, item)) if sticker else decode_dat(data, key, xor)
+                decoded = (data if path.suffix == '.jpg' else self.decode_sticker(data, item, account)) if sticker else decode_dat(data, key, xor)
                 image, mime = normalize_image(decoded)
             except (ImageUnavailable, OSError) as exc:
                 last_error = exc
                 continue
-            source_hash, vision_hash = hashlib.sha256(decoded).hexdigest(), hashlib.sha256(image).hexdigest()
+            source_hash = hashlib.sha256(decoded).hexdigest()
+            # Version sticker summaries when the vision prompt changes so old
+            # descriptions of the two panels are not reused.
+            vision_hash = ('sticker-v2:' if sticker else '') + hashlib.sha256(image).hexdigest()
             vision = old_vision[1] if old_vision and old_vision[0] == vision_hash else None
             result = None
             if record and record['source_hash'] == source_hash and record['revision'] == self.ocr.revision:
@@ -106,7 +114,9 @@ class OCRImageContext(ImageContext):
             # Parallel independent calls, with a single short-lived OCR subprocess.
             with ThreadPoolExecutor(max_workers=2) as pool:
                 ocr_future = pool.submit(self.ocr.extract, decoded) if result is None else None
-                vision_future = pool.submit(self.ai.describe_image, image, mime) if vision is None else None
+                vision_future = (pool.submit(self.ai.describe_image, image, mime, sticker_frames=True)
+                                 if vision is None and sticker and decoded.startswith((b'GIF8', b'wxgf'))
+                                 else pool.submit(self.ai.describe_image, image, mime) if vision is None else None)
                 if ocr_future:
                     try:
                         result = ocr_future.result()
@@ -125,8 +135,7 @@ class OCRImageContext(ImageContext):
                     try:
                         vision, _ = vision_future.result()
                         if sticker:
-                            vision = ('（依据发送时已选中的表情预览，仅静态画面）' if path.suffix == '.jpg'
-                                      else '（仅表情静态画面）') + vision
+                            vision = '（同一个微信表情的内容摘要）' + vision
                         if path.stem.endswith(('_t', '_b')):
                             vision = '（依据缩略图，细节可能不清晰）' + vision
                         with self.state:
@@ -139,7 +148,9 @@ class OCRImageContext(ImageContext):
         if old_vision or record:
             result = record['result'] if record and record['revision'] == self.ocr.revision else {
                 'status': 'unavailable', 'lines': [], 'notes': ['本机原图不可用，仅有旧视觉摘要，尚未补做OCR']}
-            vision = old_vision[1] if old_vision else None
+            # Older sticker captions may describe the stitched panels as two
+            # separate pictures; do not fall back to them if decoding fails.
+            vision = old_vision[1] if old_vision and (item.get('local_type', 3) & 0xffffffff) != 47 else None
             if result.get('vision_hash') and (not old_vision or old_vision[0] != result['vision_hash']):
                 vision = None
             return self.combine(vision, result, question, max_chars)

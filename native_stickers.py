@@ -26,7 +26,7 @@ class NativeStickers:
     def ui(self, action, payload):
         script = os.environ.get('WECHAT_NATIVE_STICKER_SCRIPT', '/config/bot-ui/native_stickers.py')
         result = subprocess.run([sys.executable, script, action], input=json.dumps(payload),
-                                text=True, capture_output=True, timeout=15)
+                                text=True, capture_output=True, timeout=60)
         if result.returncode:
             raise RuntimeError('Native sticker UI failed: ' + result.stderr.strip().splitlines()[-1][:180])
         return json.loads(result.stdout)
@@ -49,13 +49,15 @@ class NativeStickers:
         parsed = json.loads(text.strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip())
         rows = []
         width, height = shot['geometry'][2:]
+        scale = shot.get('scale', 1)
         for item in parsed.get('stickers', [])[:3]:
             row, column = item.get('row'), item.get('column')
             label = item.get('label')
             if (type(row) is not int or type(column) is not int or not isinstance(label, str)
                     or not (1 <= row <= 3 and 1 <= column <= 5)):
                 continue
-            x, y = 56 + 88 * (column - 1), (151 if source == 'search' else 56) + 88 * (row - 1)
+            x = scale * (56 + 88 * (column - 1))
+            y = scale * ((151 if source == 'search' else 56) + 88 * (row - 1))
             ident = secrets.token_hex(12)
             self.selections[ident] = {'group_id': group_id, 'source': source, 'query': query.strip(), 'point': [x, y],
                 'geometry': shot['geometry'], 'header': shot['header'], 'prepared': time.time()}

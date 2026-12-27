@@ -72,16 +72,65 @@ def decode_dat(data, key=None, xor_key=None):
 
 def normalize_image(data):
     """Decode fully, strip metadata and bound the upload size/resolution."""
+    if data.startswith(b'wxgf'):
+        try:
+            import av
+            start = data.find(b'\x00\x00\x00\x01\x40\x01')
+            if start < 0:
+                raise ImageUnavailable('微信动态表情的视频数据不可用')
+            first = last = None
+            with av.open(io.BytesIO(data[start:]), format='hevc') as container:
+                for index, frame in enumerate(container.decode(video=0)):
+                    if frame.width * frame.height > 25_000_000:
+                        raise ImageUnavailable('表情像素数超过限制')
+                    if first is None:
+                        first = frame
+                    last = frame
+                    if index >= 119:
+                        break
+            if first is None:
+                raise ImageUnavailable('微信动态表情没有可读取的画面')
+            frames = [first.to_image(), last.to_image()]
+            for frame in frames:
+                frame.thumbnail((800, 800))
+            width = max(frame.width for frame in frames)
+            height = max(frame.height for frame in frames)
+            picture = Image.new('RGB', (width * 2, height), 'white')
+            for index, frame in enumerate(frames):
+                picture.paste(frame.convert('RGB'), (index * width, 0))
+            output = io.BytesIO()
+            picture.save(output, format='JPEG', quality=88)
+            return output.getvalue(), 'image/jpeg'
+        except ImageUnavailable:
+            raise
+        except Exception as exc:
+            raise ImageUnavailable('微信动态表情暂时无法解码') from exc
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error', Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(data)) as im:
                 if im.width * im.height > 25_000_000:
                     raise ImageUnavailable('图片像素数超过限制')
-                im.load()
-                im.thumbnail((1600, 1600))
+                count = getattr(im, 'n_frames', 1)
+                if count > 1:
+                    indices = (0, count - 1)
+                    frames = []
+                    for index in indices:
+                        im.seek(index)
+                        frame = im.convert('RGB')
+                        frame.thumbnail((800, 800))
+                        frames.append(frame)
+                    width = max(frame.width for frame in frames)
+                    height = max(frame.height for frame in frames)
+                    picture = Image.new('RGB', (width * 2, height), 'white')
+                    for index, frame in enumerate(frames):
+                        picture.paste(frame, (index * width, 0))
+                else:
+                    im.load()
+                    picture = im.convert('RGB')
+                    picture.thumbnail((1600, 1600))
                 output = io.BytesIO()
-                im.convert('RGB').save(output, format='JPEG', quality=88)
+                picture.save(output, format='JPEG', quality=88)
                 return output.getvalue(), 'image/jpeg'
     except (OSError, ValueError, Image.DecompressionBombWarning, Image.DecompressionBombError):
         raise ImageUnavailable('图片尚不完整或格式暂不支持') from None
@@ -131,6 +180,14 @@ class ImageContext:
     def paths(self, account, group_id, item):
         if not re.fullmatch(r'[0-9]+@chatroom', group_id):
             raise ImageUnavailable('无效图片会话')
+        if (item.get('local_type', 3) & 0xffffffff) == 47:
+            digest = item.get('sticker_md5', '')
+            if not re.fullmatch(r'[0-9a-f]{32}', digest):
+                raise ImageUnavailable('表情标识不可用')
+            for path in (account / 'cache').glob('*/Emoticon/**/' + digest):
+                if path.is_file() and path.resolve().is_relative_to(account.resolve()):
+                    yield path
+            return
         packed = item.get('packed_info_data') or b''
         if isinstance(packed, str):
             packed = packed.encode()
@@ -145,8 +202,52 @@ class ImageContext:
                 if path.is_file() and path.resolve().is_relative_to(account.resolve()):
                     yield path
 
+    def decode_sticker(self, data, item, account):
+        if not data or len(data) > MAX_BYTES:
+            raise ImageUnavailable('表情文件为空或过大')
+        if is_image(data):
+            return data
+        if len(data) % 16:
+            raise ImageUnavailable('表情文件为空、过大或不完整')
+        def decrypt(key):
+            dec = Cipher(algorithms.AES(key), modes.CBC(key)).decryptor()
+            raw = dec.update(data) + dec.finalize()
+            if not is_image(raw):
+                return None
+            unpad = padding.PKCS7(128).unpadder()
+            try:
+                result = unpad.update(raw) + unpad.finalize()
+            except ValueError:
+                return None
+            return result if is_image(result) else None
+        cached = getattr(self, '_sticker_key', None)
+        if cached and cached[0] == account.name:
+            result = decrypt(cached[1])
+            if result is not None:
+                return result
+        kvcomm = self.root / 'data/wechat/.xwechat/net/kvcomm'
+        seeds = set()
+        for path in kvcomm.glob('*'):
+            seeds.update(re.findall(r'(?<![0-9])[0-9]{4,12}(?![0-9])', path.name))
+            try:
+                if path.is_file() and path.stat().st_size < 1_000_000:
+                    seeds.update(value.decode('ascii') for value in re.findall(
+                        rb'(?<![0-9])[0-9]{4,12}(?![0-9])', path.read_bytes()))
+            except OSError:
+                continue
+        ids = {self.bot_id, account.name, re.sub(r'_[0-9a-fA-F]{4}$', '', account.name)}
+        for seed in sorted(seeds)[:5000]:
+            for wxid in sorted(ids):
+                key = hashlib.md5((seed + wxid + 'EMOTICON').encode()).digest()
+                result = decrypt(key)
+                if result is not None:
+                    self._sticker_key = (account.name, key)
+                    return result
+        raise ImageUnavailable('当前账号的表情解密密钥尚未就绪')
+
     def describe(self, account, group_id, shard, item):
-        cached = self.cached(group_id, shard, item['local_id'])
+        sticker = (item.get('local_type', 3) & 0xffffffff) == 47
+        cached = None if sticker else self.cached(group_id, shard, item['local_id'])
         if cached:
             return cached
         last_error = ImageUnavailable('这张图片还没有下载到本机')
@@ -157,16 +258,20 @@ class ImageContext:
                 if len(data) > MAX_BYTES:
                     raise ImageUnavailable('图片超过大小限制')
                 key, xor = self.keys(account, data) if data[:6] == b'\x07\x08V2\x08\x07' else (None, None)
-                image, mime = normalize_image(decode_dat(data, key, xor))
+                decoded = self.decode_sticker(data, item, account) if (item.get('local_type', 3) & 0xffffffff) == 47 else decode_dat(data, key, xor)
+                image, mime = normalize_image(decoded)
             except (ImageUnavailable, OSError) as exc:
                 last_error = exc
                 continue
-            summary, _ = self.ai.describe_image(image, mime)
+            if sticker and decoded.startswith((b'GIF8', b'wxgf')):
+                summary, _ = self.ai.describe_image(image, mime, sticker_frames=True)
+            else:
+                summary, _ = self.ai.describe_image(image, mime)
             if path.stem.endswith('_t'):
                 summary = '（依据缩略图，细节可能不清晰）' + summary
             with self.state:
                 self.state.execute('INSERT OR REPLACE INTO image_memory VALUES(?,?,?,?,?)',
-                    (group_id, shard, item['local_id'], hashlib.sha256(image).hexdigest(), summary))
+                    (group_id, shard, item['local_id'], ('sticker-v2:' if sticker else '') + hashlib.sha256(image).hexdigest(), summary))
             return summary
         if isinstance(last_error, ImageUnavailable):
             raise last_error

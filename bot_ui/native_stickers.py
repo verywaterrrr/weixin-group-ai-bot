@@ -8,18 +8,25 @@ import subprocess
 import sys
 import time
 from PIL import Image
-from Xlib import display
+from Xlib import display, error
 import ui
 
 
-def panel(d, w):
+def panel(d, w, scale):
     root = d.screen().root
     origin = root.translate_coords(w.id, 0, 0)
     matches = []
     for child in root.query_tree().children:
-        g = child.get_geometry()
-        if (child.get_attributes().map_state == 2 and 450 <= g.width <= 490 and 460 <= g.height <= 500
-                and abs(g.x - origin.x - 68) <= 4 and abs(g.y - origin.y - 93) <= 4):
+        try:
+            g = child.get_geometry()
+            visible = child.get_attributes().map_state == 2
+        except (error.BadDrawable, error.BadWindow):
+            # X11 windows can disappear while the desktop is being scanned.
+            continue
+        if (visible and 450 * scale <= g.width <= 490 * scale
+                and 460 * scale <= g.height <= 500 * scale
+                and abs(g.x - origin.x - 68 * scale) <= 4 * scale
+                and abs(g.y - origin.y - 93 * scale) <= 4 * scale):
             matches.append(g)
     if len(matches) != 1:
         raise RuntimeError('Sticker panel is not uniquely visible')
@@ -31,10 +38,10 @@ def picture(d, g):
     return Image.frombytes('RGB', (g.width, g.height), data.data, 'raw', 'BGRX')
 
 
-def header(image, source):
+def header(image, source, scale):
     # Exclude the blinking search caret; query text is independently copied/checked.
-    return hashlib.sha256(image.crop((0, 65 if source == 'search' else 0,
-                                    image.width, 100 if source == 'search' else 35)).tobytes()).hexdigest()
+    top, bottom = (65, 100) if source == 'search' else (0, 35)
+    return hashlib.sha256(image.crop((0, top * scale, image.width, bottom * scale)).tobytes()).hexdigest()
 
 
 def verify_panel(d, w, template, g):
@@ -48,22 +55,23 @@ def verify_panel(d, w, template, g):
     origin = root.translate_coords(active.id, 0, 0)
     size = active.get_geometry()
     if ('wechat' not in str(active.get_wm_class()).lower() or
-            abs(origin.x - g.x) > 2 or abs(origin.y - g.y) > 2 or
+            abs(origin.x - g.x) > 2 * ui.display_scale(w) or
+            abs(origin.y - g.y) > 2 * ui.display_scale(w) or
             size.width != g.width or size.height != g.height):
         raise RuntimeError('Native sticker panel is not active')
 
 
-def set_query(g, query):
+def set_query(g, query, scale):
     keeper = subprocess.Popen(['xclip', '-selection', 'clipboard', '-in', '-quiet'],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         keeper.stdin.write(query.encode())
         keeper.stdin.close()
         time.sleep(.1)
-        ui.xdo('mousemove', g.x + 120, g.y + 38, 'click', '1')
+        ui.xdo('mousemove', g.x + 120 * scale, g.y + 38 * scale, 'click', '1')
         ui.xdo('key', '--clearmodifiers', 'ctrl+a', 'ctrl+v')
         time.sleep(.5)
-        ui.xdo('mousemove', g.x + 120, g.y + 38, 'click', '1')
+        ui.xdo('mousemove', g.x + 120 * scale, g.y + 38 * scale, 'click', '1')
         ui.xdo('key', '--clearmodifiers', 'ctrl+a', 'ctrl+c')
         time.sleep(.1)
         copied = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'], timeout=3).decode()
@@ -88,51 +96,53 @@ def main():
     template = profiles[group]['signature']
     d = display.Display(':1')
     w = ui.main_window(d)
+    scale = ui.display_scale(w)
     if sys.argv[1] == 'prepare':
         ui.verify(d, w, template)
-        if w.get_geometry().width != 980 or w.get_geometry().height != 710:
-            raise RuntimeError('Unsupported native sticker layout')
         query = payload.get('query', '')
         if not isinstance(query, str) or not 1 <= len(query) <= 30 or any(ord(c) < 32 for c in query):
             raise ValueError('Invalid sticker query')
         ui.xdo('key', 'Escape')
-        ui.xdo('mousemove', '--window', w.id, 300, 586, 'click', '1')
-        time.sleep(.3)
-        g = panel(d, w)
+        ui.xdo('mousemove', '--window', w.id, 300 * scale, 586 * scale, 'click', '1')
+        time.sleep(3)
+        g = panel(d, w, scale)
         verify_panel(d, w, template, g)
-        ui.xdo('mousemove', g.x + (35 if source == 'search' else 133), g.y + g.height - 24, 'click', '1')
+        ui.xdo('mousemove', g.x + (35 if source == 'search' else 133) * scale,
+               g.y + g.height - 24 * scale, 'click', '1')
         time.sleep(.3)
         if source == 'search':
-            set_query(g, query)
+            set_query(g, query, scale)
             # Search is live. Enter changes tabs in this client, so do not press it.
             time.sleep(2)
-            ui.xdo('mousemove', '--window', w.id, 850, 42)
+            ui.xdo('mousemove', '--window', w.id, 850 * scale, 42 * scale)
         else:
             time.sleep(.5)
-        g = panel(d, w)
+        g = panel(d, w, scale)
         im = picture(d, g)
         out = io.BytesIO()
         im.save(out, format='PNG')
         print(json.dumps({'image': base64.b64encode(out.getvalue()).decode(),
-            'header': header(im, source), 'geometry': [g.x, g.y, g.width, g.height]}))
+            'header': header(im, source, scale), 'geometry': [g.x, g.y, g.width, g.height],
+            'scale': scale}))
     elif sys.argv[1] == 'send':
         if time.time() - payload['prepared'] > 90:
             raise RuntimeError('Sticker selection expired')
-        g = panel(d, w)
+        g = panel(d, w, scale)
         if [g.x, g.y, g.width, g.height] != payload['geometry']:
             raise RuntimeError('Sticker panel moved')
-        if header(picture(d, g), source) != payload['header']:
+        if header(picture(d, g), source, scale) != payload['header']:
             raise RuntimeError('Sticker query or panel changed')
         verify_panel(d, w, template, g)
         if source == 'search':
-            ui.xdo('mousemove', g.x + 120, g.y + 38, 'click', '1')
+            ui.xdo('mousemove', g.x + 120 * scale, g.y + 38 * scale, 'click', '1')
             ui.xdo('key', '--clearmodifiers', 'ctrl+a', 'ctrl+c')
             time.sleep(.1)
             copied = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'], timeout=3).decode()
             if copied != payload['query']:
                 raise RuntimeError('Search keyword changed')
         x, y = payload['point']
-        if not (20 <= x <= g.width - 20 and (115 if source == 'search' else 40) <= y <= g.height - 65):
+        if not (20 * scale <= x <= g.width - 20 * scale
+                and (115 if source == 'search' else 40) * scale <= y <= g.height - 65 * scale):
             raise ValueError('Selection is outside sticker content')
         verify_panel(d, w, template, g)
         ui.xdo('mousemove', g.x + x, g.y + y, 'click', '1')

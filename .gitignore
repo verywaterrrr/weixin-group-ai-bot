@@ -6,6 +6,7 @@ image_keys.json
 
 bot-state.sqlite3*
 bot-health.json
+message-logs/
 bot.lock
 routing-safety-lock.json
 *.log
@@ -23,3 +24,10 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+.local-vm/
+.DS_Store
+*.pem
+*.key
+.env.*
+!.env.example

@@ -131,6 +131,22 @@ class ImageSelectionTests(unittest.TestCase):
         self.assertEqual(args[1], '111@chatroom')
         self.assertEqual(args[3]['local_id'], 13)
 
+    def test_recent_sticker_is_emotional_context_without_a_description(self):
+        xml = '<msg><emoji md5="0123456789abcdef0123456789abcdef"/></msg>'
+        self.c.execute('UPDATE ' + self.t + ' SET local_type=47,message_content=? WHERE local_id=13', (xml,))
+        self.bot.images.cached.side_effect = lambda *args, **kwargs: (
+            'A detailed sticker caption' if kwargs.get('sticker') else None)
+        messages, _ = self.bot.messages_for(self.fixture.trigger)
+        self.assertNotIn('A detailed sticker caption', str(messages))
+        self.bot.images.describe.assert_not_called()
+
+    def test_explicit_question_about_sticker_can_use_vision(self):
+        xml = '<msg><emoji md5="0123456789abcdef0123456789abcdef"/></msg>'
+        self.c.execute('UPDATE ' + self.t + ' SET local_type=47,message_content=? WHERE local_id=13', (xml,))
+        self.fixture.trigger['prompt'] = '這張GIF出自哪裡？'
+        self.assertIn('Only A picture', self.bot.image_context_for(self.fixture.trigger))
+        self.assertEqual(self.bot.images.describe.call_args.args[3]['local_id'], 13)
+
     def test_reference_cannot_load_other_group(self):
         xml = '<msg><appmsg><refermsg><type>3</type><fromusr>222@chatroom</fromusr><svrid>13</svrid></refermsg></appmsg></msg>'
         self.c.execute('UPDATE '+self.t+' SET local_type=?,message_content=? WHERE local_id=20', ((57<<32)|49, xml))
